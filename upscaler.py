@@ -1,172 +1,383 @@
 import os
 import time
-import re
-import traceback
-import subprocess
-import numpy as np
 from glob import glob
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter 
+import traceback
+import re
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter
+import torch
+import cv2 
 
-MODEL_NAME = "realesrgan-x4plus" 
-REAL_ESRGAN_EXE = "./realesrgan-ncnn-vulkan"
-TEST_FOLDER = "testt"
+try:
+    from basicsr.archs.rrdbnet_arch import RRDBNet
+    HAS_BASR_MODEL = True
+except ImportError:
+    HAS_BASR_MODEL = False
+    class RRDBNet:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __call__(self, x):
+            raise NotImplementedError("RRDBNet (basicsr) is not installed.")
+    
+MODEL_WEIGHT_PATH = 'realesrgan-x4plus.pth' 
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+TEST_FOLDER = "testt" 
+USE_FP16 = DEVICE.type == 'cuda'
 
-def run_upscayl_cli(input_path, output_path):
-    subprocess.run([
-        REAL_ESRGAN_EXE,
-        "-i", input_path,
-        "-o", output_path,
-        "-n", MODEL_NAME, 
-        "-s", "4",  
-        "-f", "png" 
-    ], check=True)
+MAX_PRE_SR_LONG_EDGE = 1500
+MIN_TILE = 64
+MAX_TILE = 512
+DEFAULT_TILE = 256
+DEFAULT_TILE_PAD = 24 
+
+class UpscaylWrapper:
+    def __init__(self, model, scale=4):
+        self.model = model
+        self.scale = scale
+        self.tile = DEFAULT_TILE
+        self.tile_pad = DEFAULT_TILE_PAD 
+
+    def enhance(self, img_np, outscale=None):
+        H, W = img_np.shape[:2]
+        outscale = self.scale if outscale is None else outscale
+        tile = self.tile
+        pad = self.tile_pad
+        stride = tile - pad * 2 
+        
+        out_H = H * outscale
+        out_W = W * outscale
+        full_sr = np.zeros((out_H, out_W, 3), dtype=np.uint8)
+        y_coords = np.arange(0, H, stride)
+        x_coords = np.arange(0, W, stride)
+        if (y_coords.size == 0) or ((y_coords[-1] + tile) < H): y_coords = np.append(y_coords, H - tile)
+        if (x_coords.size == 0) or ((x_coords[-1] + tile) < W): x_coords = np.append(x_coords, W - tile)
+        y_coords = np.unique(np.clip(y_coords, 0, H-1))
+        x_coords = np.unique(np.clip(x_coords, 0, W-1))
+        
+        dtype = torch.float16 if USE_FP16 else torch.float32
+
+        for y in y_coords:
+            for x in x_coords:
+                y1 = y
+                y2 = y + tile
+                x1 = x
+                x2 = x + tile
+                y2 = min(y2, H)
+                x2 = min(x2, W)
+                y1 = max(0, y2 - tile)
+                x1 = max(0, x2 - tile)
+                tile_img = img_np[y1:y2, x1:x2].copy()
+                
+                if tile_img.shape[0] < MIN_TILE or tile_img.shape[1] < MIN_TILE:
+                    continue
+
+                img_tensor = torch.from_numpy(tile_img).float().permute(2,0,1).unsqueeze(0)/255.
+                img_tensor = img_tensor.to(DEVICE).to(dtype)
+                
+                with torch.no_grad():
+                    out_tile = self.model(img_tensor).clamp(0,1) 
+                    
+                out_tile = (out_tile.to(torch.float32).squeeze(0).permute(1,2,0).cpu().numpy().clip(0,1)*255).astype(np.uint8)
+                out_tile_H, out_tile_W = out_tile.shape[:2]
+                out_y1 = y1 * outscale
+                out_x1 = x1 * outscale
+                out_y2 = y1 * outscale + out_tile_H
+                out_x2 = x1 * outscale + out_tile_W
+                paste_y1 = out_y1 if y == y_coords[0] else out_y1 + pad * outscale 
+                paste_x1 = out_x1 if x == x_coords[0] else out_x1 + pad * outscale
+                paste_y2 = out_y2 if y == y_coords[-1] else out_y2 - pad * outscale
+                paste_x2 = out_x2 if x == x_coords[-1] else out_x2 - pad * outscale
+                
+                slice_y1 = pad * outscale if y != y_coords[0] else 0
+                slice_x1 = pad * outscale if x != x_coords[0] else 0
+                slice_y2 = out_tile_H - (pad * outscale if y != y_coords[-1] else 0)
+                slice_x2 = out_tile_W - (pad * outscale if x != x_coords[-1] else 0)
+                target_H = paste_y2 - paste_y1
+                target_W = paste_x2 - paste_x1
+                
+                source_slice = out_tile[slice_y1:min(slice_y1 + target_H, out_tile_H), 
+                                        slice_x1:min(slice_x1 + target_W, out_tile_W)]
+                
+                if target_H > 0 and target_W > 0 and source_slice.shape[0] == target_H and source_slice.shape[1] == target_W:
+                    full_sr[paste_y1:paste_y1 + target_H, paste_x1:paste_x1 + target_W] = source_slice
+        
+        return full_sr, None
+
+SR_MODEL = None
+if HAS_BASR_MODEL:
+    try:
+        ckpt = torch.load(MODEL_WEIGHT_PATH, map_location=DEVICE)
+        state_dict = ckpt.get('params_ema') or ckpt.get('params') or ckpt
+        
+        NET_ARCH = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
+        
+        new_state_dict = {k.replace('model.', ''): v for k, v in state_dict.items()}
+        NET_ARCH.load_state_dict(new_state_dict, strict=True)
+        NET_ARCH.eval().to(DEVICE)
+        
+        if USE_FP16:
+            NET_ARCH.half()
+            print("Model converted to FP16 for performance/precision matching.")
+            
+        SR_MODEL = UpscaylWrapper(NET_ARCH)
+        print(f"Loaded Super Resolution model on {DEVICE} for best results.") 
+
+    except Exception as e:
+        print(f"FAILED TO LOAD SR MODEL: {type(e).__name__}. Falling back to Lanczos.")
+        HAS_BASR_MODEL = False
+
+if not HAS_BASR_MODEL:
+    class DummyUpscaylWrapper:
+        def __init__(self, scale=4): self.scale = scale
+        def enhance(self, img_np, outscale=None):
+            return cv2.resize(img_np, (img_np.shape[1]*self.scale, img_np.shape[0]*self.scale), interpolation=cv2.INTER_LANCZOS4), None
+    SR_MODEL = DummyUpscaylWrapper(scale=4)
 
 def read_image(image_path):
     with Image.open(image_path) as img:
         img.load()
-        
         has_alpha = img.mode in ["RGBA", "LA"]
         alpha_channel = None
         
         if has_alpha:
-            alpha_channel = img.split()[-1].copy()
-            img_body = img.convert("RGB")
-        else:
-            img_body = img.convert("RGB")
-            
-        return img_body, alpha_channel 
+            alpha_channel = img.split()[-1] 
+            img = img.convert("RGB") 
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        return img.copy(), alpha_channel.copy() if alpha_channel else None 
 
-def enforce_alpha_transparency(pil_img, alpha=None):
-    if pil_img.mode != "RGBA":
-        pil_img = pil_img.convert("RGBA")
+def enforce_alpha_transparency(pil_img_rgb_upscaled, original_alpha_channel_raw):
+    pil_img_rgba = pil_img_rgb_upscaled.convert("RGBA")
         
-    if alpha is not None:
-        W, H = pil_img.size
-        scaled_alpha = alpha.resize((W, H), Image.Resampling.LANCZOS)
+    if original_alpha_channel_raw is not None:
+        W, H = pil_img_rgba.size
+        scaled_alpha = original_alpha_channel_raw.resize((W, H), Image.Resampling.LANCZOS)
         
-        r, g, b, _ = pil_img.split()
-        pil_img = Image.merge("RGBA", (r, g, b, scaled_alpha))
-        
-    return pil_img
-
-def transfer_color_from_source(target_img, source_img):
-    W, H = target_img.size
-    src_resized = source_img.resize((W, H), Image.Resampling.LANCZOS)
-    return Image.fromarray(np.clip(np.array(src_resized), 0, 255).astype(np.uint8))
-
-def upscale_with_upscayl(image_path, alpha):
-    base_name, ext = os.path.splitext(os.path.basename(image_path))
-    temp_input_path = os.path.join(TEST_FOLDER, f"{base_name}_temp_input.png")
-    temp_img_body = Image.open(image_path).convert("RGB")
-    temp_img_body.save(temp_input_path)
-
-    tmp_out = os.path.join(TEST_FOLDER, f"{base_name}_tmp_upscaled.png")
-    run_upscayl_cli(temp_input_path, tmp_out)
-    upscaled_img = Image.open(tmp_out).convert("RGB")
-    upscaled_img_with_alpha = enforce_alpha_transparency(upscaled_img, alpha)
-    os.remove(tmp_out)
-    os.remove(temp_input_path)
+        r, g, b, _ = pil_img_rgba.split()
+        pil_img_rgba = Image.merge("RGBA", (r, g, b, scaled_alpha))
     
-    return upscaled_img_with_alpha 
+    return pil_img_rgba
 
-def create_header(text, width, height=80, font_size=28):
-    try:
-        font = ImageFont.truetype("arial.ttf", font_size)
-    except:
-        font = ImageFont.load_default()
-    img = Image.new("RGB", (width, height), color="#1e1e1e")
-    draw = ImageDraw.Draw(img)
-    draw.text((width / 2, height / 2), text, fill="white", font=font, anchor="mm")
+def preprocess_for_sr(pil_image, max_long_edge=MAX_PRE_SR_LONG_EDGE):
+    W, H = pil_image.size
+    long_edge = max(W, H)
+    if long_edge > max_long_edge:
+        scale = max_long_edge / long_edge
+        return pil_image.resize((int(W*scale), int(H*scale)), Image.Resampling.LANCZOS), scale
+    return pil_image, 1.0
+
+def adaptive_tile_for_resolution(resolution):
+    W, H = resolution
+    long_edge = max(W, H)
+    
+    if long_edge > 4000: tile = MAX_TILE 
+    elif long_edge > 2000: tile = DEFAULT_TILE
+    elif long_edge > 1000: tile = DEFAULT_TILE
+    else: tile = max(MIN_TILE, DEFAULT_TILE//2) 
+    tile_pad = getattr(SR_MODEL, 'tile_pad', DEFAULT_TILE_PAD)
+    return int(tile), int(tile_pad)
+
+def pad_to_multiple(pil_image, multiple=4):
+    W, H = pil_image.size
+    pad_W = (multiple - (W % multiple)) % multiple
+    pad_H = (multiple - (H % multiple)) % multiple
+    if pad_W == 0 and pad_H == 0: return pil_image, 0, 0
+    new_W, new_H = W+pad_W, H+pad_H
+    padded_img = Image.new(pil_image.mode, (new_W,new_H), color=(0,0,0))
+    padded_img.paste(pil_image, (0,0))
+    return padded_img, pad_W, pad_H
+    
+def transfer_color_from_source(target_img, source_img):
+    return target_img
+
+def SR_MODEL_upscale_fallback(pil_image):
+    scale = SR_MODEL.scale
+    pre_img, pre_scale = preprocess_for_sr(pil_image)
+    
+    if HAS_BASR_MODEL:
+        padded_img, pad_W, pad_H = pad_to_multiple(pre_img, multiple=SR_MODEL.scale)
+    else:
+        padded_img, pad_W, pad_H = pre_img, 0, 0
+        
+    if HAS_BASR_MODEL:
+        temp_path = os.path.join(TEST_FOLDER, 'temp_input_for_sr.png')
+        padded_img.save(temp_path)
+        img_for_sr = cv2.imread(temp_path, cv2.IMREAD_COLOR)
+        img_for_sr = cv2.cvtColor(img_for_sr, cv2.COLOR_BGR2RGB)
+        os.remove(temp_path)
+    else:
+        img_for_sr = np.array(padded_img)
+
+    tile, tile_pad = adaptive_tile_for_resolution(padded_img.size)
+    
+    if HAS_BASR_MODEL:
+        SR_MODEL.tile = tile
+        SR_MODEL.tile_pad = tile_pad
+    
+    sr_img_np = None
+    tried = 0
+    while tried < 3:
+        try:
+            if HAS_BASR_MODEL:
+                with torch.no_grad():
+                    sr_img_np, _ = SR_MODEL.enhance(img_for_sr, outscale=SR_MODEL.scale)
+            else:
+                sr_img_np, _ = SR_MODEL.enhance(img_for_sr, outscale=SR_MODEL.scale)
+            break
+        except RuntimeError as e:
+            if 'out of memory' in str(e).lower() and torch.cuda.is_available() and HAS_BASR_MODEL:
+                torch.cuda.empty_cache()
+                W,H = img_for_sr.shape[1], img_for_sr.shape[0]
+                img_for_sr = cv2.resize(img_for_sr, (max(256,int(W*0.75)), max(256,int(H*0.75))), interpolation=cv2.INTER_AREA)
+                SR_MODEL.tile = max(MIN_TILE,int(tile*0.5))
+                SR_MODEL.tile_pad = max(5,int(tile_pad*0.5))
+                tried += 1
+                continue
+            else: 
+                raise
+    if sr_img_np is None: raise RuntimeError("SR model failed to produce output.")
+    final_img = Image.fromarray(sr_img_np)
+      
+    if pad_W>0 or pad_H>0:
+        final_img = final_img.crop((0,0,final_img.width-pad_W*SR_MODEL.scale, final_img.height-pad_H*SR_MODEL.scale))
+        
+    analysis = {"resolution": final_img.size, "is_low_res": final_img.width * final_img.height < 1000000, "quality": "HIGH_QUALITY"} 
+    return final_img, analysis
+
+
+def upscale_logo_elements(pil_image_body_rgb, original_alpha_channel_raw):
+    
+    pil_image_for_sr = pil_image_body_rgb.convert("RGB") 
+    
+    sr_result_rgb_pil, sr_analysis = SR_MODEL_upscale_fallback(pil_image_for_sr)
+    
+    final_color_rgb_pil = transfer_color_from_source(sr_result_rgb_pil, pil_image_body_rgb)
+    
+    if original_alpha_channel_raw is None: 
+        print("No alpha channel detected converting near-black areas to transparent (fallback).")
+        upscaled_img = final_color_rgb_pil.convert("RGBA")
+        data = np.array(upscaled_img)
+        r, g, b, a = data.T 
+        black_mask = (r < 10) & (g < 10) & (b < 10)        
+        data[black_mask.T] = (0, 0, 0, 0) 
+        upscaled_img = Image.fromarray(data)
+        
+        return upscaled_img, sr_analysis
+    else:
+        print("Alpha channel found reapplying original alpha mask for perfect transparency.")
+        upscaled_img = enforce_alpha_transparency(final_color_rgb_pil, original_alpha_channel_raw)
+        return upscaled_img, sr_analysis
+
+def process_image_pipeline(image_path):
+    original_img_body, original_alpha_channel = read_image(image_path)
+    print(f"Upscaling 4x (Model: {'RRDBNet' if HAS_BASR_MODEL else 'Lanczos Fallback'})")
+    upscaled_img, analysis = upscale_logo_elements(original_img_body, original_alpha_channel)
+    return {"original": original_img_body, "original_alpha": original_alpha_channel, "upscaled": upscaled_img, "analysis": analysis}
+
+def create_header(text, width, height, font_size=30):
+    try: font = ImageFont.truetype("arial.ttf", font_size)
+    except: font = ImageFont.load_default()
+    img = Image.new('RGB', (width,height), color='#1e1e1e')
+    d = ImageDraw.Draw(img)
+    d.text((width/2, height/2), text, fill=(255,255,255), font=font, anchor="mm")
     return img
 
-def create_checkerboard(W, H, size=40):
-    color1 = (204, 204, 204, 255)
-    color2 = (153, 153, 153, 255)
-    tile = Image.new("RGBA", (size * 2, size * 2))
+def create_checkerboard_tile(W, H, tile_size=40, color1=(204, 204, 204, 255), color2=(153, 153, 153, 255)):
+    tile = Image.new('RGBA', (tile_size * 2, tile_size * 2))
     draw = ImageDraw.Draw(tile)
-    draw.rectangle([0, 0, size, size], fill=color1)
-    draw.rectangle([size, size, size * 2, size * 2], fill=color1)
-    draw.rectangle([size, 0, size * 2, size], fill=color2)
-    draw.rectangle([0, size, size, size * 2], fill=color2)
-    checker = Image.new("RGBA", (W, H))
+    draw.rectangle([0, 0, tile_size, tile_size], fill=color1)
+    draw.rectangle([tile_size, tile_size, tile_size * 2, tile_size * 2], fill=color1)
+    draw.rectangle([tile_size, 0, tile_size * 2, tile_size], fill=color2)
+    draw.rectangle([0, tile_size, tile_size, tile_size * 2], fill=color2)
+    checkerboard = Image.new('RGBA', (W, H))
     for x in range(0, W, tile.width):
         for y in range(0, H, tile.height):
-            checker.paste(tile, (x, y))
-    return checker
+            checkerboard.paste(tile, (x, y))
+    return checkerboard
 
-def stack_and_save(original, upscaled, alpha, output_path):
-    W, H = upscaled.size
-    orig_resized = original.resize((W, H), Image.Resampling.LANCZOS)
-    orig_resized_with_alpha = enforce_alpha_transparency(orig_resized, alpha)
-    upscaled_with_alpha = upscaled 
+def save_enhanced_image_with_alpha(pil_img, output_path):
+    if pil_img.mode != "RGBA": pil_img = pil_img.convert("RGBA")
+    pil_img.save(output_path)
 
-    spacing = 20
-    total_W = W * 2 + spacing
-    header_H = 80
-    total_H = H + header_H
-
-    final_img = Image.new("RGBA", (total_W, total_H), (0, 0, 0, 0))
-    checker = create_checkerboard(total_W, H)
-    final_img.paste(checker, (0, header_H))
-
-    headers = [
-        create_header("Original (Resized)", W, header_H),
-        create_header("Upscaled Result (4x, " + MODEL_NAME + ")", W, header_H)
+def stack_and_save_images(stages, output_path, spacing=20):
+    upscaled_img = stages["upscaled"]
+    W_full, H_full = upscaled_img.size
+    original_resized_for_display = stages["original"].resize((W_full,H_full), Image.Resampling.LANCZOS)
+    original_resized_with_alpha = enforce_alpha_transparency(original_resized_for_display, stages["original_alpha"])
+    
+    images_to_stack = [
+        original_resized_with_alpha,
+        upscaled_img
     ]
 
-    x = 0
-    for h_img in headers:
-        final_img.paste(h_img, (x, 0))
-        x += W + spacing
+    header_height = 80
+    headers_text = ["Original (Lanczos Resized)", "Upscaled Result (4x, RRDBNet/Lanczos)"]
+    header_images = [create_header(text, W_full, header_height).convert("RGBA") for text in headers_text]
+    total_width = W_full * 2 + spacing * 1
+    total_height = header_height + H_full
+    final_stack = Image.new("RGBA", (total_width, total_height), (0,0,0,0))
+    checkerboard_bg = create_checkerboard_tile(total_width, H_full)
+    final_stack.paste(checkerboard_bg, (0, header_height))
+    
+    current_x = 0
+    for header in header_images:
+        final_stack.paste(header, (current_x,0), header)
+        current_x += W_full + spacing
 
-    x = 0
-    for img in [orig_resized_with_alpha, upscaled_with_alpha]:
-        final_img.paste(img, (x, header_H), img) 
-        x += W + spacing
+    current_x = 0
+    for img in images_to_stack:
+        if img.mode != "RGBA": img = img.convert("RGBA")
+        final_stack.paste(img, (current_x, header_height), img) 
+        current_x += W_full + spacing
+    final_stack.save(output_path)
 
-    final_img.save(output_path)
-
-def process_all_images():
-    if not os.path.exists(TEST_FOLDER):
-        print(f"Folder '{TEST_FOLDER}' not found.")
-        return
-
-    exts = ("jpg", "jpeg", "png")
-    all_imgs = []
-    for ext in exts:
-        all_imgs.extend([
-            p for p in glob(os.path.join(TEST_FOLDER, f"*.{ext}")) 
-            if "_temp_input" not in os.path.basename(p) and "_tmp_upscaled" not in os.path.basename(p) and "_enhanced_4x" not in os.path.basename(p)
-        ])
-        all_imgs.extend([
-            p for p in glob(os.path.join(TEST_FOLDER, f"*.{ext.upper()}"))
-            if "_temp_input" not in os.path.basename(p) and "_tmp_upscaled" not in os.path.basename(p) and "_enhanced_4x" not in os.path.basename(p)
-        ])
-
-    if not all_imgs:
-        print("No images found in testt/")
-        return
-
-    print(f"Found {len(all_imgs)} image(s). Starting upscale using {MODEL_NAME}…")
-
-    for path in sorted(all_imgs):
-        name = os.path.basename(path)
-        print(f"\nProcessing {name}")
-        start = time.time()
-        try:
-            img, alpha = read_image(path) 
-            upscaled = upscale_with_upscayl(path, alpha)
-
-            out_base, _ = os.path.splitext(path)
-            out_upscaled = f"{out_base}_enhanced_4x.png"
-            out_stack = f"{out_base}_stacked_comparison.png"
-            upscaled.save(out_upscaled)
-            stack_and_save(img, upscaled, alpha, out_stack)
-
-            print(f"Done in {time.time() - start:.1f}s")
-        except Exception as e:
-            print(f"Error on {name}: {e}")
-            traceback.print_exc()
+def natural_sort_key(s):
+    filename = os.path.basename(s)
+    return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', filename)]
 
 if __name__ == "__main__":
-    process_all_images()
+    
+    if not os.path.exists(TEST_FOLDER):
+        print(f"Error: The '{TEST_FOLDER}' folder was not found. Please create it and add images to upscale.")
+    else:
+        image_extensions = ['jpg','jpeg','png']
+        all_paths = []
+
+        for ext in image_extensions:
+            all_paths.extend(glob(os.path.join(TEST_FOLDER, f'*.{ext}')))
+            all_paths.extend(glob(os.path.join(TEST_FOLDER, f'*.{ext.upper()}')))
+
+        output_suffixes = [
+            '_enhanced_4x.png', '_enhanced_4x.jpg', '_upscaled.jpg', '.upscaled.png', '_enhanced.png',
+            '_stacked_comparison.png'
+        ] 
+        
+        image_paths = [p for p in all_paths if not any(p.lower().endswith(suffix) for suffix in output_suffixes)]
+        image_paths = [p for p in image_paths if not any(s in os.path.basename(p).lower() for s in ['stacked', 'comparison'])] 
+        image_paths.sort(key=natural_sort_key) 
+
+        if not image_paths:
+            print(f"No original images found in '{TEST_FOLDER}'.")
+        else:
+            print(f"Found {len(image_paths)} original image(s) to process in '{TEST_FOLDER}'.")
+
+            for path in image_paths:
+                print(f"\n Processing: {os.path.basename(path)} ---")
+                start_time = time.time()
+                try:
+                    stages = process_image_pipeline(path)
+                    base_name, ext = os.path.splitext(os.path.basename(path))
+                    
+                    stacked_path = os.path.join(TEST_FOLDER, f"{base_name}_stacked_comparison.png")
+                    stack_and_save_images(stages, stacked_path)
+                    print(f"Saved comparison stack to: {os.path.basename(stacked_path)}")
+                    
+                    upscaled_path = os.path.join(TEST_FOLDER, f"{base_name}_enhanced_4x.png")
+                    save_enhanced_image_with_alpha(stages["upscaled"], upscaled_path)
+                    print(f"Saved upscaled image to: {os.path.basename(upscaled_path)}")
+                    
+                    elapsed = time.time() - start_time
+                    print(f"Done in {elapsed:.1f}s")
+                except Exception as e:
+                    print(f"Error processing {os.path.basename(path)}: {repr(e)}")
+                    traceback.print_exc()
