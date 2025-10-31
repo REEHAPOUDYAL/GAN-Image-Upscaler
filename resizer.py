@@ -20,7 +20,7 @@ except ImportError:
         def __init__(self, *args, **kwargs):
             pass
         def __call__(self, x):
-            raise NotImplementedError("RRDBNet (basicsr) is not installed.")
+            raise NotImplementedError("basicsr not installed.")
     
 MODEL_WEIGHT_PATH = 'realesrgan-x4plus.pth' 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -120,7 +120,7 @@ if HAS_BASR_MODEL:
             print("Model converted to FP16")
             
         SR_MODEL = UpscaylWrapper(NET_ARCH)
-        print(f"Loaded Super Resolution model on {DEVICE} for best results.") 
+        print(f"Loaded model on {DEVICE}.") 
 
     except Exception as e:
         print(f"Failed loading the model {type(e).__name__}. Fallback to Lanczos.")
@@ -271,7 +271,7 @@ def process_image_pipeline(image_path):
 class Upscaler:
     def __init__(self, scale: int = 4, resize_width: int = None, resize_height: int = None):
         if not SR_MODEL:
-             raise RuntimeError("SR Model not loaded. Check prerequisites and model weights.")
+             raise RuntimeError("SR Model not loaded.")
         self.scale = scale
         self.resize_width = resize_width
         self.resize_height = resize_height
@@ -279,7 +279,7 @@ class Upscaler:
 
     def trim_and_pad(self, input_path: str, output_path: str, border_size: int = 5):
         if not os.path.exists(input_path):
-            raise FileNotFoundError(f"Input file not found for trimming: {input_path}")
+            raise FileNotFoundError(f"Input file not found: {input_path}")
             
         print(f"Trimming {os.path.basename(input_path)} with {border_size}px padding...")
         try:
@@ -386,8 +386,8 @@ if __name__ == "__main__":
     image_paths = [p for p in all_images if not any(p.lower().endswith(suffix) for suffix in output_suffixes)]
     image_paths.sort(key=natural_sort_key)
     if not image_paths:
-        print(f"No original images found in {INPUT_FOLDER}.")
-        print("Note: Output files from previous runs are filtered out.")
+        print(f"No images found in {INPUT_FOLDER}.")
+        print("Note: Output files filtered out.")
     else:
         print(f"Found {len(image_paths)} original image(s) to process.")
         
