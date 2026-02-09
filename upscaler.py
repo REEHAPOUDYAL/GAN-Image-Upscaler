@@ -19,9 +19,9 @@ except ImportError:
         def __call__(self, x):
             raise NotImplementedError("RRDBNet (basicsr) is not installed.")
     
-MODEL_WEIGHT_PATH = 'realesrgan-x4plus.pth' 
+MODEL_WEIGHT_PATH = 'C:\\Users\\poudy\\Downloads\\nraster\\RealESRGAN_x4plus.pth' 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-TEST_FOLDER = "testt" 
+TEST_FOLDER = "C:\\Users\\poudy\\Downloads\\nraster" 
 USE_FP16 = DEVICE.type == 'cuda'
 
 MAX_PRE_SR_LONG_EDGE = 1500
